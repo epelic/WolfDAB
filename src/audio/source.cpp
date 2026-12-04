@@ -17,6 +17,7 @@ struct wolfdab_source {
     int sample_rate{48000};
     bool network{};
     ULONGLONG next_restart_ms{};
+    ULONGLONG last_pcm_ms{};
     std::wstring ffmpeg_exe, media;
     std::string meta_buffer, metadata;
     std::vector<int16_t> pcm_buffer;
@@ -71,6 +72,7 @@ static bool launch_media(wolfdab_source_t *s) {
     if(!ok){CloseHandle(rd);CloseHandle(erd);LOGE("FFmpeg CreateProcess failed: %lu",GetLastError());return false;}
     CloseHandle(pi.hThread);s->process=pi.hProcess;s->pipe=rd;s->meta_pipe=erd;
     s->pcm_buffer.clear();s->pcm_pos=0;s->pcm_primed=false;
+    s->last_pcm_ms=GetTickCount64();
     return true;
 }
 wolfdab_source_t *wolfdab_source_open_media_ex(const wchar_t *ffmpeg_exe,const wchar_t *media,int sample_rate) {
@@ -87,13 +89,20 @@ static void poll_metadata(wolfdab_source_t *s){
 
 const char *wolfdab_source_metadata(wolfdab_source_t*s){poll_metadata(s);return s&&!s->metadata.empty()?s->metadata.c_str():nullptr;}
 
-/* FFmpeg normally reconnects streams itself.  If a server closes it hard and
- * FFmpeg exits, relaunch it once per second.  This is intentionally called
- * only after the child has exited, so the real-time DAB path never waits for
- * a network timeout or for a still-running decoder. */
+/* FFmpeg normally reconnects streams itself. A number of HTTP/Icecast
+ * failures leave it alive while its PCM pipe is permanently idle; recover
+ * both an exited child and a network child idle for ten seconds. */
 static void restart_if_ended(wolfdab_source_t *s) {
-    if(!s || !s->process || WaitForSingleObject(s->process,0)!=WAIT_OBJECT_0)return;
+    if(!s || !s->process)return;
     ULONGLONG now=GetTickCount64();
+    DWORD state=WaitForSingleObject(s->process,0);
+    if(state==WAIT_TIMEOUT && s->network && now-s->last_pcm_ms>=10000){
+        LOGW("FFmpeg network source stalled for 10 seconds; restarting");
+        TerminateProcess(s->process,1);
+        WaitForSingleObject(s->process,1000);
+        state=WaitForSingleObject(s->process,0);
+    }
+    if(state!=WAIT_OBJECT_0)return;
     if(now<s->next_restart_ms)return;
     s->next_restart_ms=now+1000;
     if(launch_media(s)) { s->next_restart_ms=0; LOGI("FFmpeg source restarted"); }
@@ -128,6 +137,7 @@ size_t wolfdab_source_read(wolfdab_source_t*s,int16_t*dst,size_t samples){
                 s->pcm_buffer.resize(old);return false;
             }
             s->pcm_buffer.resize(old+got/sizeof(int16_t));
+            if(got)s->last_pcm_ms=GetTickCount64();
         }
         return true;
     };

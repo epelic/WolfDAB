@@ -62,6 +62,7 @@ struct hackrf_tx {
     _Atomic uint64_t  samples_pushed;
     _Atomic uint64_t  samples_consumed;
     _Atomic uint64_t  underruns;
+    _Atomic int       failed;
     int               started;
 };
 
@@ -94,10 +95,14 @@ static int tx_callback(hackrf_transfer *xfer) {
             out[2 * (done + i) + 1] = (int8_t)lrintf(im);
         }
         if (got < want) {
-            /* Underrun: emit zeros for the remainder and bump counter. */
-            memset(out + 2 * (done + got), 0, 2 * (want - got));
+            /* Do not transmit zero IQ through a partly formed DAB frame.
+             * Receivers with strict synchronisers react much better to RF
+             * disappearing than to a corrupted frame sequence. */
             atomic_fetch_add_explicit(&tx->underruns, (want - got),
                                       memory_order_relaxed);
+            atomic_store_explicit(&tx->failed, 1, memory_order_relaxed);
+            LOGE("HackRF TX underrun: stopping RF stream");
+            return -1;
         }
         done += want;
     }
@@ -202,4 +207,8 @@ void hackrf_tx_get_stats(const hackrf_tx_t *tx, hackrf_tx_stats_t *s) {
     s->samples_pushed   = atomic_load_explicit(&tx->samples_pushed,   memory_order_relaxed);
     s->samples_consumed = atomic_load_explicit(&tx->samples_consumed, memory_order_relaxed);
     s->underruns        = atomic_load_explicit(&tx->underruns,        memory_order_relaxed);
+}
+
+int hackrf_tx_has_failed(const hackrf_tx_t *tx) {
+    return !tx || atomic_load_explicit(&tx->failed, memory_order_relaxed);
 }

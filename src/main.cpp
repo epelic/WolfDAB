@@ -26,6 +26,7 @@
 #include <cctype>
 #include <cmath>
 #include <complex>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <ctime>
@@ -856,6 +858,113 @@ static int svc_pipe_produce(svc_pipe &p) {
     return 0;
 }
 
+/* Keep each service encoder independent from the real-time RF producer.
+ * This is the same work scheduling model used by the Pluto transmitter:
+ * filesystem/MOT work in one service must not starve the common DAB clock. */
+class svc_worker_pool {
+public:
+    svc_worker_pool(svc_pipe *pipes, int count)
+        : pipes_(pipes), count_(count), results_((size_t)count, 0) {
+        workers_.reserve((size_t)count_);
+        for (int i = 0; i < count_; ++i)
+            workers_.emplace_back([this, i] { worker(i); });
+    }
+
+    ~svc_worker_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            ++generation_;
+        }
+        start_cv_.notify_all();
+        for (auto &thread : workers_) if (thread.joinable()) thread.join();
+    }
+
+    bool produce() {
+        run(job::produce, nullptr, nullptr);
+        for (int result : results_) if (result != 0) return false;
+        return true;
+    }
+
+    void build_msc(const uint8_t *const *inputs, uint8_t *output) {
+        memset(output, 0, DAB_MSC_FRAME_BYTES);
+        run(job::msc, inputs, output);
+    }
+
+private:
+    enum class job { none, produce, msc };
+
+    void run(job next, const uint8_t *const *inputs, uint8_t *output) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        current_ = next;
+        msc_inputs_ = inputs;
+        msc_output_ = output;
+        remaining_ = count_;
+        ++generation_;
+        start_cv_.notify_all();
+        done_cv_.wait(lock, [this] { return remaining_ == 0; });
+    }
+
+    void worker(int index) {
+        uint64_t seen = 0;
+        std::vector<uint8_t> encoded(DAB_MSC_CIF_BYTES);
+        for (;;) {
+            job work;
+            const uint8_t *input = nullptr;
+            uint8_t *output = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                start_cv_.wait(lock, [this, &seen] {
+                    return stopping_ || generation_ != seen;
+                });
+                if (stopping_) return;
+                seen = generation_;
+                work = current_;
+                if (work == job::msc) {
+                    input = msc_inputs_[index];
+                    output = msc_output_;
+                }
+            }
+
+            int result = 0;
+            if (work == job::produce) {
+                result = svc_pipe_produce(pipes_[index]);
+            } else if (work == job::msc) {
+                dab_msc_subch_t *subch = pipes_[index].subch;
+                const size_t in_bytes = dab_msc_subch_in_bytes(subch);
+                const size_t out_bytes = dab_msc_subch_out_bytes(subch);
+                const size_t offset = dab_msc_subch_start_byte(subch);
+                for (unsigned cif = 0; cif < DAB_MSC_CIFS_PER_FRAME; ++cif) {
+                    dab_msc_subch_encode_cif(subch,
+                                             input + (size_t)cif * in_bytes,
+                                             encoded.data());
+                    memcpy(output + (size_t)cif * DAB_MSC_CIF_BYTES + offset,
+                           encoded.data(), out_bytes);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                results_[(size_t)index] = result;
+                if (--remaining_ == 0) done_cv_.notify_one();
+            }
+        }
+    }
+
+    svc_pipe *pipes_;
+    int count_;
+    std::vector<int> results_;
+    std::vector<std::thread> workers_;
+    std::mutex mutex_;
+    std::condition_variable start_cv_, done_cv_;
+    uint64_t generation_ = 0;
+    int remaining_ = 0;
+    bool stopping_ = false;
+    job current_ = job::none;
+    const uint8_t *const *msc_inputs_ = nullptr;
+    uint8_t *msc_output_ = nullptr;
+};
+
 static int cmd_tx(const char *const *source_specs, int n_svcs,
                   const int *bitrates, const int *codecs, const int *sample_rates, const int *channels,
                   const dab_eep_profile_t *eep_profiles,
@@ -920,11 +1029,11 @@ static int cmd_tx(const char *const *source_specs, int n_svcs,
         return 1;
     }
 
-    /* Pre-fill only a short lead-in.  The ring itself is deliberately much
-     * larger, so a late audio/FFmpeg worker cannot drain the RF clock. */
+    /* Keep the same 1.5-second lead as Pluto so Windows scheduling and MOT
+     * file scans cannot empty the USB callback ring after start-up. */
     {
         const size_t prefill = std::min(hackrf_tx_writable(tx),
-                                        (size_t)DAB_MODE_I_FRAME_SAMPLES * 3u);
+                                        (size_t)3072000u);
         std::vector<std::complex<float>> silence(prefill);
         hackrf_tx_push(tx,
             reinterpret_cast<const float _Complex *>(silence.data()),
@@ -949,10 +1058,8 @@ static int cmd_tx(const char *const *source_specs, int n_svcs,
 
     /* Build service descriptor array for FIC. */
     dab_svc_desc descs[64];
-    dab_msc_subch_t *subchs[64];
     for (int i = 0; i < n_svcs; ++i) {
         descs[i]  = pipes[i].desc;
-        subchs[i] = pipes[i].subch;
     }
 
     uint8_t fic_in_frame[DAB_FIC_FRAME_IN_BYTES];
@@ -962,20 +1069,20 @@ static int cmd_tx(const char *const *source_specs, int n_svcs,
 
     uint32_t cif_counter = 0;
     uint64_t rf_frames   = 0;
+    svc_worker_pool worker_pool(pipes, n_svcs);
 
     auto t_start = std::chrono::steady_clock::now();
-    auto t_next  = t_start + std::chrono::milliseconds(500);
+    auto t_next  = t_start + std::chrono::seconds(5);
 
     while (!stop_requested()) {
         auto now = std::chrono::steady_clock::now();
         if (seconds > 0 && now - t_start >= std::chrono::seconds(seconds)) break;
 
-        /* Produce one superframe per service. */
-        for (int i = 0; i < n_svcs; ++i) {
-            if (svc_pipe_produce(pipes[i]) != 0) {
-                LOGE("encoder error svc %d", i + 1);
-                goto done;
-            }
+        if (hackrf_tx_has_failed(tx)) goto done;
+
+        if (!worker_pool.produce()) {
+            LOGE("service encoder error");
+            goto done;
         }
 
         /* Drain when all queues have >= 4 CIFs. */
@@ -1001,7 +1108,7 @@ static int cmd_tx(const char *const *source_specs, int n_svcs,
                                 pipes[i].bytes_per_cif);
                 msc_in_ptrs[i] = msc_in_bufs[i];
             }
-            dab_msc_frame_build_multi(subchs, msc_in_ptrs, n_svcs, msc_out_frame);
+            worker_pool.build_msc(msc_in_ptrs, msc_out_frame);
 
             dab_frame_build(fctx, fic_out_frame, msc_out_frame,
                             reinterpret_cast<float _Complex *>(iq_frame));
@@ -1011,14 +1118,17 @@ static int cmd_tx(const char *const *source_specs, int n_svcs,
             const float _Complex *p =
                 reinterpret_cast<const float _Complex *>(iq_frame);
             while (to_push > 0 && !stop_requested()) {
+                if (hackrf_tx_has_failed(tx)) goto done;
                 size_t w = hackrf_tx_push(tx, p, to_push);
                 if (w == 0) {
+                    if (hackrf_tx_has_failed(tx)) goto done;
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     continue;
                 }
                 p       += w;
                 to_push -= w;
             }
+            if (to_push > 0 && !stop_requested()) goto done;
 
             for (int i = 0; i < n_svcs; ++i)
                 for (int j = 0; j < 4; ++j)
@@ -1040,7 +1150,7 @@ static int cmd_tx(const char *const *source_specs, int n_svcs,
                  (unsigned long long)s.samples_pushed,
                  (unsigned long long)s.samples_consumed,
                  (unsigned long long)s.underruns);
-            t_next += std::chrono::milliseconds(500);
+            t_next += std::chrono::seconds(30);
         }
     }
 done:

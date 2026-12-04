@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <windows.h>
 #define strcasecmp _stricmp
 #endif
 
@@ -59,6 +60,65 @@ static int detect_content_type(const char *path, int *ctype, int *csubtype) {
     }
     return -1;
 }
+
+/* A number of consumer receivers accept only small baseline-JPEG MOT
+ * objects.  Convert every slide before packetising it, so PNG metadata,
+ * progressive JPEGs, colour profiles and oversized source images never
+ * reach their MOT parser.  ffmpeg.exe is distributed next to dabtx.exe. */
+#ifdef _WIN32
+static int quote_arg(char *out, size_t cap, const char *arg) {
+    size_t p = 0;
+    if (p + 1 >= cap) return -1;
+    out[p++] = '"';
+    for (const char *s = arg; *s; ++s) {
+        if (*s == '"' || *s == '\\') {
+            if (p + 1 >= cap) return -1;
+            out[p++] = '\\';
+        }
+        if (p + 1 >= cap) return -1;
+        out[p++] = *s;
+    }
+    if (p + 2 > cap) return -1;
+    out[p++] = '"'; out[p] = 0;
+    return 0;
+}
+
+static int mot_read_file(const char *path, uint8_t **data, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long n = ftell(f);
+    if (n <= 0 || n > MOT_MAX_IMAGE_SIZE) { fclose(f); return -1; }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return -1; }
+    fclose(f); *data = buf; *len = (size_t)n; return 0;
+}
+
+static int mot_convert_to_jpeg(const char *input, uint8_t **data, size_t *len) {
+    char exe[MAX_PATH], ffmpeg[MAX_PATH], temp_dir[MAX_PATH], temp_file[MAX_PATH], output[MAX_PATH + 5];
+    DWORD got = GetModuleFileNameA(NULL, exe, sizeof(exe));
+    if (!got || got >= sizeof(exe)) return -1;
+    char *slash = strrchr(exe, '\\'); if (!slash) return -1;
+    slash[1] = 0;
+    if (snprintf(ffmpeg, sizeof(ffmpeg), "%sffmpeg.exe", exe) < 0 || GetFileAttributesA(ffmpeg) == INVALID_FILE_ATTRIBUTES) return -1;
+    if (!GetTempPathA(sizeof(temp_dir), temp_dir) || !GetTempFileNameA(temp_dir, "wdb", 0, temp_file)) return -1;
+    DeleteFileA(temp_file);
+    if (snprintf(output, sizeof(output), "%s.jpg", temp_file) < 0) return -1;
+    char q_ffmpeg[MAX_PATH * 2 + 4], q_input[MAX_PATH * 2 + 4], q_output[MAX_PATH * 2 + 4], command[MAX_PATH * 6 + 512];
+    if (quote_arg(q_ffmpeg, sizeof(q_ffmpeg), ffmpeg) || quote_arg(q_input, sizeof(q_input), input) || quote_arg(q_output, sizeof(q_output), output)) return -1;
+    int n = snprintf(command, sizeof(command), "%s -nostdin -hide_banner -loglevel error -y -i %s -frames:v 1 -vf scale=320:240:force_original_aspect_ratio=decrease -pix_fmt yuvj420p -q:v 18 -f image2 %s", q_ffmpeg, q_input, q_output);
+    if (n < 0 || (size_t)n >= sizeof(command)) return -1;
+    STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi)); si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(ffmpeg, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!ok) { DeleteFileA(output); return -1; }
+    WaitForSingleObject(pi.hProcess, INFINITE); DWORD exit_code = 1; GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    int result = exit_code == 0 ? mot_read_file(output, data, len) : -1;
+    DeleteFileA(output);
+    return result;
+}
+#endif
 
 /*
  * Build MOT header per ETSI EN 301 234 §6.1.
@@ -222,7 +282,6 @@ static mot_enc_t *mot_enc_build(const uint8_t *data, size_t data_len,
         e->dg_len[e->n_dgs] = dg_len;
         e->n_dgs++;
     }
-
     e->state = MOT_STATE_LENGTH_IND;
     e->cur_dg = 0;
     e->cur_offset = 0;
@@ -236,34 +295,24 @@ mot_enc_t *mot_enc_new(const char *image_path, const char *content_name,
     if (!image_path || transport_id == 0) return NULL;
 
     int ctype, csubtype;
-    if (detect_content_type(image_path, &ctype, &csubtype) != 0) {
-        LOGE("mot: unsupported file type: %s (need .jpg/.jpeg/.png)", image_path);
+    ctype = 0x02; csubtype = 0x01; /* Image/JFIF after normalisation. */
+    size_t img_size = 0; uint8_t *img = NULL;
+#ifdef _WIN32
+    if (mot_convert_to_jpeg(image_path, &img, &img_size) != 0) {
+        LOGE("mot: image conversion failed or output exceeds %d bytes: %s", MOT_MAX_IMAGE_SIZE, image_path);
         return NULL;
     }
-
-    FILE *f = fopen(image_path, "rb");
-    if (!f) { LOGE("mot: cannot open %s", image_path); return NULL; }
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsize <= 0 || fsize > MOT_MAX_IMAGE_SIZE) {
-        LOGE("mot: file too large or empty (%ld bytes, max %d)", fsize, MOT_MAX_IMAGE_SIZE);
-        fclose(f); return NULL;
+#else
+    if (detect_content_type(image_path, &ctype, &csubtype) != 0 || mot_read_file(image_path, &img, &img_size) != 0) {
+        LOGE("mot: cannot load %s", image_path); return NULL;
     }
-    size_t img_size=(size_t)fsize;
-    uint8_t *img = (uint8_t *)malloc(img_size);
-    if (!img) { fclose(f); return NULL; }
-    if (fread(img, 1, img_size, f) != img_size) {
-        LOGE("mot: read error"); free(img); fclose(f); return NULL;
-    }
-    fclose(f);
-
-    if(ctype==0x02&&csubtype==0x01&&ensure_jpeg_jfif(&img,&img_size)<0){LOGE("mot: invalid JPEG/JFIF image");free(img);return NULL;}
+    if (ctype == 0x02 && csubtype == 0x01 && ensure_jpeg_jfif(&img, &img_size) < 0) { free(img); return NULL; }
+#endif
 
     mot_enc_t *e = mot_enc_build(img, img_size, content_name,
                                  ctype, csubtype, transport_id);
     if (e)
-        LOGI("mot: %s loaded, %zu bytes, %d DGs",image_path,img_size,e->n_dgs);
+        LOGI("mot: %s converted to baseline JPEG, %zu bytes, %d DGs",image_path,img_size,e->n_dgs);
     free(img);
     return e;
 }

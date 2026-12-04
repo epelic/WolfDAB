@@ -25,8 +25,9 @@ int hackrf_tx_probe(void);
  * pre-fill the sample ring before the TX callback starts pulling, which
  * avoids a cold-start underrun burst (~256 ms of zeros). start() then
  * arms the TX callback that converts complex float to int8 I/Q on the
- * fly and bumps an underrun counter readable via hackrf_tx_stats() when
- * the ring runs dry.
+ * fly.  An underrun is terminal: the stream is stopped instead of emitting
+ * invalid zero-IQ data in the middle of a DAB frame.  Callers must check
+ * hackrf_tx_has_failed() while producing RF data.
  *
  * hackrf_tx_push() is non-blocking: it writes as many samples as fit and
  * returns the actual number. Callers are expected to back off (sleep or
@@ -49,6 +50,7 @@ void         hackrf_tx_close(hackrf_tx_t *tx);
 size_t hackrf_tx_writable(const hackrf_tx_t *tx);
 size_t hackrf_tx_push(hackrf_tx_t *tx, const float _Complex *samples, size_t n);
 void   hackrf_tx_get_stats(const hackrf_tx_t *tx, hackrf_tx_stats_t *s);
+int    hackrf_tx_has_failed(const hackrf_tx_t *tx);
 
 #ifdef __cplusplus
 }
